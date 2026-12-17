@@ -43,6 +43,7 @@ import type { KnownHostsStore } from './ssh/known-hosts'
 import { capabilityCacheKey, probeCapabilities } from './ssh/capabilities'
 import type { Job } from './adapters/types'
 import { SQUEUE_COMMAND, parseSqueue } from './adapters/squeue'
+import { explainSlurmFailure } from './adapters/slurm-errors'
 import type { JobHistory } from './adapters/sacct'
 import { parseSacct, sacctCommand } from './adapters/sacct'
 import type { JobDetail } from './adapters/types'
@@ -1373,11 +1374,16 @@ export function registerIpcHandlers(deps: IpcDeps): void {
         const parsed = parseSqueue(listResult.stdout)
         if (!parsed.ok) {
           rawParts.push(`$ ${SQUEUE_COMMAND}\nexit=${String(listResult.code)}\n${parsed.reason}\n${listResult.stderr}`)
+          /*
+           * JSON 的 `errors` 往往只有一句 `function 0x… failed`。
+           * 真正的故障在 stderr（如"slurmdbd 的 6819 拒绝连接"），先翻它。
+           */
+          const explained = explainSlurmFailure(listResult.stderr, parsed.reason)
           steps.push({
             phase: 'queue',
             ok: false,
             message: '连上了，但队列读不出来',
-            hint: parsed.reason,
+            hint: explained ?? parsed.reason,
             ms: Date.now() - queueStart
           })
           return {
@@ -2075,10 +2081,13 @@ export function registerIpcHandlers(deps: IpcDeps): void {
           // 非 0 退出：命令本身有问题（老版本不支持 --json、权限不足等），
           // 不能当成"没有作业"，必须如实报错
           if (result.code !== 0) {
+            const explained = explainSlurmFailure(result.stderr)
             throw new SshError({
               kind: 'remote',
-              message: `squeue 执行失败（退出码 ${result.code ?? 'null'}）`,
-              hint: '可能是这个集群的 SLURM 版本不支持 --json。',
+              message: explained ?? `squeue 执行失败（退出码 ${result.code ?? 'null'}）`,
+              hint: explained
+                ? '这是集群侧的问题，与本机配置无关。'
+                : '可能是这个集群的 SLURM 版本不支持 --json。',
               raw: [`$ ${SQUEUE_COMMAND}`, result.stderr.trim() || '（无输出）'].join('\n'),
               code: String(result.code)
             })
@@ -2086,12 +2095,19 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 
           const parsed = parseSqueue(result.stdout)
           if (!parsed.ok) {
-            // 解析失败必须带上原文，否则用户没法自救（docs/03 的硬规则）
+            const explained = explainSlurmFailure(result.stderr, parsed.reason)
+            /*
+             * JSON 的 errors 往往只有一句 `function 0x… failed`；stderr 里才有
+             * "slurmdbd 6819 拒绝连接"这种让人知道该等还是该改配置的句子。
+             * 认出来就优先用它；stderr 也一起放进 raw（以前只放了 stdout 的 JSON）。
+             */
             throw new SshError({
               kind: 'remote',
-              message: `解析作业队列失败：${parsed.reason}`,
-              hint: '把下面的原始输出发出来，方便对照字段变化。',
-              raw: parsed.raw
+              message: explained ?? `解析作业队列失败：${parsed.reason}`,
+              hint: explained
+                ? '这是集群侧的问题，与本机配置无关；原始输出在下面。'
+                : '把下面的原始输出发出来，方便对照字段变化。',
+              raw: [parsed.raw, result.stderr.trim()].filter(Boolean).join('\n')
             })
           }
           return parsed.data
